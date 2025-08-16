@@ -307,7 +307,7 @@
 	for found = (plot-by-id (plots browser-window) number)
 	until found
 	finally (return (values browser-window found))))
-	
+
 (defun close-figure (number)
   "Close a figure"
   (multiple-value-bind (browser-window figure)
@@ -478,7 +478,7 @@
       (plot-to-active-plot plot ;; :config (make-instance 'plotly:plotly-config :editable t )
 			   )))
   (values))
-    
+
 ;; Converting from matlab single string styles to plotly styles
 (defun search-and-delete (search-string string)
   (let ((position (search search-string string)))
@@ -504,7 +504,7 @@
 		 (setf matlab-style remainder))))
     (unless (= (length matlab-style) 0)
       (let ((maybe-color (matlab-colour->plotly-colour (elt matlab-style 0))))
-	(when maybe-color (setf color maybe-color) (setf matlab-style (subseq matlab-style 1))))) 
+	(when maybe-color (setf color maybe-color) (setf matlab-style (subseq matlab-style 1)))))
    (unless (= (length matlab-style) 0)
       (let ((maybe-marker (matlab-marker->plotly-marker (elt matlab-style 0))))
 	(when maybe-marker (setf marker maybe-marker) (setf matlab-style (subseq matlab-style 1)))))
@@ -571,7 +571,7 @@
 (defun surface (x y z &key (plot (get-active-plot)))
   "Z should be a 2D, x and y 1d sequences.
   (let* ((x (loop for x from -4 below 4 by 0.1 collect x))
-         (y (loop for y from -8 below 8 by 0.1 collect y)) 
+         (y (loop for y from -8 below 8 by 0.1 collect y))
 	 (z (make-array (list (length y) (length x)))))
      (loop for x in x
    	   for xidx from 0
@@ -588,7 +588,7 @@
     (plot-to-active-plot
      (make-instance 'plotly-plot :traces traces :layout layout)
      :active-plot plot)))
-    
+
 (defun label-and-title-plot (&optional x-label y-label title)
   "Add x-label, y-label, and title.  title works on 3d plots, but x-label and
  y-label doesn't... I just haven't read the plotly docs on 3d scatter plots yet."
@@ -631,7 +631,7 @@
     (scatter3d data))
   (figure)
   (let* ((x (loop for x from -4 below 4 by 0.1 collect x))
-         (y (loop for y from -8 below 8 by 0.1 collect y)) 
+         (y (loop for y from -8 below 8 by 0.1 collect y))
 	 (z (make-array (list (length y) (length x)))))
     (loop for x in x
    	  for xidx from 0
@@ -639,3 +639,186 @@
 		   for yidx from 0
 		   do (setf (aref z yidx xidx) (* (cos (+ (* x x) (* y y)))))))
     (surface x y z)))
+
+;;; Live Plotting Infrastructure
+
+(defvar *live-plots* (make-hash-table :test 'equal)
+  "Hash table of live plots indexed by name")
+
+(defclass live-plot ()
+  ((name :initarg :name :accessor live-plot-name)
+   (plot :initarg :plot :accessor live-plot-plot)
+   (data-buffer :initarg :data-buffer :accessor live-plot-data-buffer :initform nil)
+   (max-points :initarg :max-points :accessor live-plot-max-points :initform 1000)
+   (auto-scale :initarg :auto-scale :accessor live-plot-auto-scale :initform t)
+   (x-range :initarg :x-range :accessor live-plot-x-range :initform nil)
+   (y-range :initarg :y-range :accessor live-plot-y-range :initform nil)
+   (last-update-count :initarg :last-update-count :accessor live-plot-last-update-count :initform 0)))
+
+(defun create-live-plot (name &key (max-points 1000) (auto-scale t)
+                                  (title "Live Plot") (x-label "Index") (y-label "Value"))
+  "Create a new live plot that can be updated"
+  (maybe-start-workbench)
+  (figure)
+  (let* ((plot (get-active-plot))
+         (live-plot (make-instance 'live-plot
+                                   :name name
+                                   :plot plot
+                                   :max-points max-points
+                                   :auto-scale auto-scale)))
+
+    (setf (plotly:data plot) nil)
+    (setf (plotly:traces plot) nil)
+
+    (setf (plotly:text (plotly:title (plotly:layout plot))) title)
+    (setf (plotly:text (plotly:title (plotly:x-axis (plotly:layout plot)))) x-label)
+    (setf (plotly:text (plotly:title (plotly:y-axis (plotly:layout plot)))) y-label)
+
+    (setf (gethash name *live-plots*) live-plot)
+
+    live-plot))
+
+(defun append-live-data (plot-name x-value y-value)
+  "Append a new data point to a live plot"
+  (let ((live-plot (gethash plot-name *live-plots*)))
+    (unless live-plot
+      (error "Live plot ~a not found" plot-name))
+
+    (let ((buffer (live-plot-data-buffer live-plot)))
+      ;; Initialize buffer if needed
+      (unless buffer
+        (setf buffer (make-array 0 :adjustable t :fill-pointer 0))
+        (setf (live-plot-data-buffer live-plot) buffer))
+
+      ;; Add new point
+      (vector-push-extend (list x-value y-value) buffer)
+
+      ;; Limit buffer size
+      (when (> (length buffer) (live-plot-max-points live-plot))
+        (setf buffer (subseq buffer (- (length buffer) (live-plot-max-points live-plot))))
+        (setf (live-plot-data-buffer live-plot) buffer))
+
+      ;; Update the plot
+      (update-live-plot-display live-plot))))
+
+(defun auto-scale-live-plot (live-plot data)
+  "Autoscale the axes based on current data"
+  (when data
+    (let* ((x-values (mapcar #'first data))
+           (y-values (mapcar #'second data))
+           (x-min (apply #'min x-values))
+           (x-max (apply #'max x-values))
+           (y-min (apply #'min y-values))
+           (y-max (apply #'max y-values))
+           (x-margin (* 0.05 (- x-max x-min)))
+           (y-margin (* 0.05 (- y-max y-min))))
+
+      ;; Set axis ranges with small margins
+      (setf (plotly:range (plotly:x-axis (plotly:layout (live-plot-plot live-plot))))
+            (list (- x-min x-margin) (+ x-max x-margin)))
+      (setf (plotly:range (plotly:y-axis (plotly:layout (live-plot-plot live-plot))))
+            (list (- y-min y-margin) (+ y-max y-margin))))))
+
+(defun update-live-plot-display (live-plot)
+  "Update the display of a live plot with current buffer data"
+  (let* ((plot (live-plot-plot live-plot))
+         (buffer (live-plot-data-buffer live-plot))
+         (data (when buffer (coerce buffer 'list)))
+         (current-count (if data (length data) 0)))
+
+    ;; Only update if we have new data
+    (when (and data (> current-count (live-plot-last-update-count live-plot)))
+      ;; Create trace data
+      (let ((trace-data (list (list :data data :name (live-plot-name live-plot)
+                                    :color "blue" :line "solid"))))
+        (let ((traces (data-and-style-to-traces trace-data)))
+          ;; Create a complete plotly-plot object
+          (let ((plotly-plot (make-instance 'plotly:plotly-plot
+                                            :traces traces
+                                            :layout (plotly:layout plot))))
+
+            ;; Auto-scale if enabled
+            (when (live-plot-auto-scale live-plot)
+              (auto-scale-live-plot live-plot data))
+
+            ;; Use plot-to-active-plot to properly update the display
+            (plot-to-active-plot plotly-plot :active-plot plot)
+
+            ;; Update the last update count
+            (setf (live-plot-last-update-count live-plot) current-count))))))
+
+  )
+
+(defun update-live-plot (plot-name data-points)
+  "Update a live plot with multiple data points at once"
+  (let ((live-plot (gethash plot-name *live-plots*)))
+    (unless live-plot
+      (error "Live plot ~a not found" plot-name))
+
+    (dolist (point data-points)
+      (append-live-data plot-name (first point) (second point)))))
+
+(defun clear-live-plot (plot-name)
+  "Clear all data from a live plot"
+  (let ((live-plot (gethash plot-name *live-plots*)))
+    (when live-plot
+      (setf (live-plot-data-buffer live-plot) nil)
+      (let ((plot (live-plot-plot live-plot)))
+        (setf (plotly:data plot) nil)
+        (setf (plotly:traces plot) nil)
+        (refresh plot)))))
+
+(defun set-live-plot-limits (plot-name &key x-range y-range auto-scale)
+  "Set axis limits for a live plot"
+  (let ((live-plot (gethash plot-name *live-plots*)))
+    (when live-plot
+      (when auto-scale
+        (setf (live-plot-auto-scale live-plot) auto-scale))
+      (when x-range
+        (setf (live-plot-x-range live-plot) x-range)
+        (setf (plotly:range (plotly:x-axis (plotly:layout (live-plot-plot live-plot)))) x-range))
+      (when y-range
+        (setf (live-plot-y-range live-plot) y-range)
+        (setf (plotly:range (plotly:y-axis (plotly:layout (live-plot-plot live-plot)))) y-range))
+      (refresh (live-plot-plot live-plot)))))
+
+(defun get-live-plot (plot-name)
+  "Get a live plot by name"
+  (gethash plot-name *live-plots*))
+
+(defun list-live-plots ()
+  "List all active live plots"
+  (loop for name being the hash-keys of *live-plots*
+        collect name))
+
+(defun demo-live-plot (&optional (duration 10))
+  "Demo function to test live plotting functionality.
+   Creates a live plot and adds animated data points over the specified duration (seconds)."
+  (progn
+    (when (get-live-plot "demo")
+      (clear-live-plot "demo"))
+
+    (create-live-plot "demo"
+                      :title "Live Plot Demo - Real-time Animation"
+                      :x-label "Time (seconds)"
+                      :y-label "Value"
+                      :max-points 200
+                      :auto-scale t)
+
+    ;; Add data points with animation
+    (let ((start-time (get-internal-real-time))
+          (points-added 0)
+          (update-interval 0.05)) ; 50ms updates = 20 FPS
+      (loop while (< (/ (- (get-internal-real-time) start-time) internal-time-units-per-second) duration) do
+        (let* ((elapsed (/ (- (get-internal-real-time) start-time) internal-time-units-per-second))
+               (x elapsed)
+               (y (* (+ 1 (* 0.5 elapsed)) (sin (+ (* elapsed 3.0) (* 0.5 (sin (* elapsed 0.5))))))))
+
+          (incf points-added)
+          (when (= 0 (mod points-added 20)))
+
+          (append-live-data "demo" x y)
+
+          (sleep update-interval))))
+
+    ))

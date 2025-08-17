@@ -648,12 +648,15 @@
 (defclass live-plot ()
   ((name :initarg :name :accessor live-plot-name)
    (plot :initarg :plot :accessor live-plot-plot)
-   (data-buffer :initarg :data-buffer :accessor live-plot-data-buffer :initform nil)
+   (data-start-idx :initarg :data-start-idx :accessor live-plot-data-start-idx :initform 0)
+   (data-stop-idx :initarg :data-stop-idx :accessor live-plot-data-stop-idx :initform 0)
+   (data-buffer :initarg :data-buffer :accessor live-plot-data-buffer
+                :initform (make-array 0 :adjustable t :fill-pointer 0))
    (max-points :initarg :max-points :accessor live-plot-max-points :initform 1000)
    (auto-scale :initarg :auto-scale :accessor live-plot-auto-scale :initform t)
    (x-range :initarg :x-range :accessor live-plot-x-range :initform nil)
    (y-range :initarg :y-range :accessor live-plot-y-range :initform nil)
-   (last-update-count :initarg :last-update-count :accessor live-plot-last-update-count :initform 0)))
+   (last-update-idx :initarg :last-update-idx :accessor live-plot-last-update-idx  :initform 0)))
 
 (defun create-live-plot (name &key (max-points 1000) (auto-scale t)
                                   (title "Live Plot") (x-label "Index") (y-label "Value"))
@@ -684,22 +687,14 @@
     (unless live-plot
       (error "Live plot ~a not found" plot-name))
 
-    (let ((buffer (live-plot-data-buffer live-plot)))
-      ;; Initialize buffer if needed
-      (unless buffer
-        (setf buffer (make-array 0 :adjustable t :fill-pointer 0))
-        (setf (live-plot-data-buffer live-plot) buffer))
+    (vector-push-extend (list x-value y-value) (slot-value live-plot 'data-buffer))
 
-      ;; Add new point
-      (vector-push-extend (list x-value y-value) buffer)
-
-      ;; Limit buffer size
-      (when (> (length buffer) (live-plot-max-points live-plot))
-        (setf buffer (subseq buffer (- (length buffer) (live-plot-max-points live-plot))))
-        (setf (live-plot-data-buffer live-plot) buffer))
-
-      ;; Update the plot
-      (update-live-plot-display live-plot))))
+    (if   (> (slot-value live-plot 'data-stop-idx) (slot-value live-plot 'max-points))
+          (progn ;; Out of space in the plot, shift the window
+            (incf (slot-value live-plot 'data-stop-idx))
+            (incf (slot-value live-plot 'data-start-idx)))
+          (incf (slot-value live-plot 'data-stop-idx))) ;; room in the plot, extend window
+    (update-live-plot-display live-plot)))
 
 (defun auto-scale-live-plot (live-plot data)
   "Autoscale the axes based on current data"
@@ -723,13 +718,14 @@
   "Update the display of a live plot with current buffer data"
   (let* ((plot (live-plot-plot live-plot))
          (buffer (live-plot-data-buffer live-plot))
-         (data (when buffer (coerce buffer 'list)))
-         (current-count (if data (length data) 0)))
+         (data-start (slot-value live-plot 'data-start-idx))
+         (data-stop (slot-value live-plot 'data-stop-idx))
+         (plot-data (when buffer (coerce (subseq buffer data-start data-stop) 'list))))
 
     ;; Only update if we have new data
-    (when (and data (> current-count (live-plot-last-update-count live-plot)))
+    (when (and plot-data (not (equal data-stop (slot-value live-plot 'last-update-idx))))
       ;; Create trace data
-      (let ((trace-data (list (list :data data :name (live-plot-name live-plot)
+      (let ((trace-data (list (list :data plot-data :name (live-plot-name live-plot)
                                     :color "blue" :line "solid"))))
         (let ((traces (data-and-style-to-traces trace-data)))
           ;; Create a complete plotly-plot object
@@ -739,13 +735,13 @@
 
             ;; Auto-scale if enabled
             (when (live-plot-auto-scale live-plot)
-              (auto-scale-live-plot live-plot data))
+              (auto-scale-live-plot live-plot plot-data))
 
             ;; Use plot-to-active-plot to properly update the display
             (plot-to-active-plot plotly-plot :active-plot plot)
 
             ;; Update the last update count
-            (setf (live-plot-last-update-count live-plot) current-count))))))
+            (setf (slot-value live-plot 'last-update-idx) data-stop))))))
 
   )
 
@@ -802,7 +798,7 @@
                       :title "Live Plot Demo - Real-time Animation"
                       :x-label "Time (seconds)"
                       :y-label "Value"
-                      :max-points 200
+                      :max-points 50
                       :auto-scale t)
 
     ;; Add data points with animation
